@@ -35,4 +35,6 @@ def unitree_go2_pie_parkour_amp_runner_cfg() -> RslRlOnPolicyRunnerCfg:
   cfg.algorithm = PIEAmpPpoAlgorithmCfg(**algorithm)
   cfg.obs_groups["amp"] = ("amp",)
   cfg.experiment_name = "go2_pie_parkour_amp"
+  # Same left-right shared control law as PIE Parkour.
+  cfg.algorithm.mirror_loss_coef = 1.0
   return cfg

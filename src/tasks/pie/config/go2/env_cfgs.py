@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp import dr
@@ -132,6 +132,23 @@ def _proprio_terms(*, noisy: bool) -> dict[str, ObservationTermCfg]:
   }
 
 
+@dataclass
+class RaisedGridPatternCfg(GridPatternCfg):
+  """Grid whose rays start ``origin_height`` above the sensor frame.
+
+  Heights stay relative to the sensor frame (``height_scan`` subtracts hits from
+  the frame position), but terrain above the frame, such as a platform taller
+  than the trunk, is hit instead of being passed through from inside.
+  """
+
+  origin_height: float = 1.0
+
+  def generate_rays(self, mj_model, device):
+    offsets, directions = super().generate_rays(mj_model, device)
+    offsets[:, 2] = self.origin_height
+    return offsets, directions
+
+
 def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
   """Create the self-contained, stair-focused Go2 PIE environment."""
   terrain_scan = RayCastSensorCfg(
@@ -139,10 +156,10 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
     frame=ObjRef(type="body", name="base_link", entity="robot"),
     ray_alignment="yaw",
     # Inclusive sampling gives 18 x 11 = 198 privileged height samples.
-    pattern=GridPatternCfg(size=(1.7, 1.0), resolution=0.1),
+    pattern=RaisedGridPatternCfg(size=(1.7, 1.0), resolution=0.1),
     max_distance=5.0,
     exclude_parent_body=True,
-    include_geom_groups=(0, 1, 2),
+    include_geom_groups=(0,),  # terrain only: robot visual meshes are group 2
     debug_vis=False,
   )
 

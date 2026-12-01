@@ -193,6 +193,18 @@ class PIEActorModel(nn.Module):
       transformer_layer,
       num_layers=int(cfg.get("transformer_layers", 2)),
     )
+    # The transformer and the token mean are blind to token order, so each depth
+    # token gets its CNN feature-cell position (row ~ distance ahead, column ~
+    # lateral). Flatten order is row-major, matching the meshgrid below.
+    with torch.no_grad():
+      rows, columns = self.depth_encoder(torch.zeros(1, *self.depth_shape)).shape[-2:]
+    yy, xx = torch.meshgrid(
+      torch.linspace(-1, 1, rows), torch.linspace(-1, 1, columns), indexing="ij"
+    )
+    self.register_buffer(
+      "depth_grid", torch.stack((xx, yy), dim=-1).reshape(-1, 2), persistent=False
+    )
+    self.depth_position = nn.Linear(2, self.token_dim)
     return 2 * self.token_dim
 
   def forward(
@@ -374,7 +386,7 @@ class PIEActorModel(nn.Module):
     depth: torch.Tensor,
   ) -> torch.Tensor:
     history_token = self.history_encoder(self.history_normalizer(history))
-    depth_tokens = self._encode_depth(depth)
+    depth_tokens = self._encode_depth(depth) + self.depth_position(self.depth_grid)
     leading_shape = history_token.shape[:-1]
     tokens = torch.cat([history_token.unsqueeze(-2), depth_tokens], dim=-2)
     token_count = tokens.shape[-2]

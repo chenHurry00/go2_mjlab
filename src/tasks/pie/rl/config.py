@@ -14,3 +14,4 @@ class PIEPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
   successor_loss_coef: float = 1.0
   kl_loss_coef: float = 4.0
   successor_target_group: str = "successor_target"
+  mirror_loss_coef: float = 0.0

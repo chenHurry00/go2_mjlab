@@ -15,11 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # MuJoCo selects its offscreen backend at import time, before CLI parsing.
 os.environ.setdefault("MUJOCO_GL", "egl")
 
+import mujoco
 import numpy as np
 import torch
 import tyro
 import yaml
-from mjlab.envs import mdp as env_mdp
 from mjlab.managers import EventTermCfg
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.rl.exporter_utils import attach_metadata_to_onnx
@@ -27,7 +27,10 @@ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainOutput
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.utils.wrappers import VideoRecorder
-from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
+from mjlab.viewer import NativeMujocoViewer, VerbosityLevel, ViserPlayViewer
+from mjlab.viewer.native.keys import (
+    KEY_COMMA, KEY_LEFT_BRACKET, KEY_PERIOD, KEY_RIGHT_BRACKET, KEY_T,
+)
 
 import src.tasks  # noqa: F401
 from scripts.play import (
@@ -44,7 +47,10 @@ class PlayPIEConfig:
     task: Literal["Unitree-Go2-PIE-Parkour", "Unitree-Go2-PIE-Parkour-AMP", "Unitree-Go2-MTE-Parkour-AMP", "Unitree-Go2-PIE"] = "Unitree-Go2-PIE-Parkour"
     terrain: Literal["all", "flat", "step", "gap", "platform", "stairs_up", "stairs_down", "slope_up", "slope_down"] = "all"
     terrain_level: int = 0
-    """Fixed difficulty from 0 (easy) to 9 (hard)."""
+    """Initial difficulty from 0 (easy) to 9 (hard).
+
+    All ten levels are built into the scene, so 0-9 jump straight to a level and
+    [ / ] step down/up while the viewer is running."""
     terrain_length: float = 36.0
     """Total lane length; parkour lanes repeat roughly 18 m obstacle segments."""
     terrain_gap: float = 4.0
@@ -163,13 +169,87 @@ def _configure_playback_terrain(env_cfg, cfg: PlayPIEConfig) -> None:
         )
     generator.sub_terrains = terrains
     generator.num_cols = len(generator.sub_terrains)
-    generator.num_rows = 1
+    # Build every difficulty row once so the level can be switched at runtime.
+    generator.num_rows = 10
     generator.curriculum = True
-    generator.difficulty_range = (cfg.terrain_level / 9, cfg.terrain_level / 9)
-    env_cfg.scene.terrain.max_init_terrain_level = 0
+    # Row r covers difficulty r/9, so each row equals one terrain level.
+    generator.difficulty_range = (0.0, 10.0 / 9.0)
+    env_cfg.scene.terrain.max_init_terrain_level = cfg.terrain_level
     if "route_failed" in env_cfg.terminations:
         # Empty space separates lanes; it is not part of the drivable route.
         env_cfg.terminations["route_failed"].params["lane_width"] = lane_width
+
+
+def _select_terrain_column(env, env_ids) -> None:
+    """Pin each environment to a fixed terrain column so every lane is used."""
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+    terrain = env.scene.terrain
+    if terrain is None or terrain.terrain_origins is None:
+        return
+    columns = terrain.terrain_origins.shape[1]
+    terrain.terrain_types[env_ids] = env_ids % columns
+    terrain.env_origins[env_ids] = terrain.terrain_origins[
+        terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]
+    ]
+
+
+class CameraFrustumViewer(NativeMujocoViewer):
+    """Native viewer that draws the depth camera frustum as line segments."""
+
+    CAMERA_NAME = "front_depth"
+    LENGTH = 1.5
+    """Drawn edge length in metres; the policy itself clips depth at 3 m."""
+    LINE_WIDTH = 2.0
+    RGBA = (1.0, 0.55, 0.1, 1.0)
+
+    def _update_debug_visualizers(self, viewer: mujoco.viewer.Handle) -> None:
+        super()._update_debug_visualizers(viewer)
+        self._draw_frustum(viewer)
+
+    def _camera_aspect(self) -> float:
+        for sensor in self.env.unwrapped.cfg.scene.sensors or ():
+            if getattr(sensor, "name", None) == self.CAMERA_NAME:
+                return sensor.width / sensor.height
+        return 1.0
+
+    def _draw_frustum(self, viewer: mujoco.viewer.Handle) -> None:
+        model, data = self.mjm, self.mjd
+        if model is None or data is None:
+            return
+        cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, self.CAMERA_NAME)
+        if cam_id < 0:
+            return
+        body = model.cam_bodyid[cam_id]
+        body_rot = data.xmat[body].reshape(3, 3)
+        local_rot = np.zeros(9)
+        mujoco.mju_quat2Mat(local_rot, model.cam_quat[cam_id])
+        rot = body_rot @ local_rot.reshape(3, 3)
+        apex = data.xpos[body] + body_rot @ model.cam_pos[cam_id]
+        length = self.LENGTH
+        half_h = length * np.tan(np.radians(model.cam_fovy[cam_id]) / 2.0)
+        half_w = half_h * self._camera_aspect()
+        forward, right, up = -rot[:, 2], rot[:, 0], rot[:, 1]
+        far = apex + length * forward
+        corners = [
+            far + sx * half_w * right + sy * half_h * up
+            for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1))
+        ]
+        edges = [(apex, corner) for corner in corners] + [
+            (corners[index], corners[(index + 1) % 4]) for index in range(4)
+        ]
+        scene = viewer.user_scn
+        for start, end in edges:
+            if scene.ngeom >= scene.maxgeom:
+                return
+            geom = scene.geoms[scene.ngeom]
+            mujoco.mjv_initGeom(
+                geom, mujoco.mjtGeom.mjGEOM_LINE, np.zeros(3), np.zeros(3),
+                np.eye(3).flatten(), np.zeros(4, dtype=np.float32),
+            )
+            mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_LINE, self.LINE_WIDTH, start, end)
+            geom.rgba[:] = self.RGBA
+            scene.ngeom += 1
 
 
 class PIEPlaybackEnv(KeyboardCommandEnv):
@@ -254,7 +334,7 @@ def run_play_pie(cfg: PlayPIEConfig) -> dict:
     # Select the new tile before reset_base reads env_origins.
     env_cfg.events.pop("randomize_terrain", None)
     env_cfg.events = {
-        "select_terrain": EventTermCfg(func=env_mdp.randomize_terrain, mode="reset"),
+        "select_terrain": EventTermCfg(func=_select_terrain_column, mode="reset"),
         **env_cfg.events,
     }
     is_parkour = cfg.task in ("Unitree-Go2-PIE-Parkour", "Unitree-Go2-PIE-Parkour-AMP", "Unitree-Go2-MTE-Parkour-AMP")
@@ -269,6 +349,7 @@ def run_play_pie(cfg: PlayPIEConfig) -> dict:
     if direct_control and not is_parkour:
         _keyboard_command_limits(env_cfg, "twist")
     env = env_cfg.class_type(cfg=env_cfg, device=cfg.device, render_mode="rgb_array" if cfg.video else None)
+    env.scene.terrain.terrain_levels[:] = cfg.terrain_level
     window = None
     try:
         if cfg.video:
@@ -299,7 +380,7 @@ def run_play_pie(cfg: PlayPIEConfig) -> dict:
         segments = {name: terrain.repetitions for name, terrain in env_cfg.scene.terrain.terrain_generator.sub_terrains.items()}
         print(f"[INFO] Obstacle segments per lane: {segments}")
         if is_parkour and not direct_control:
-            speed_mode = f"fixed {cfg.speed:g}" if cfg.speed is not None else f"uniform {cfg.speed_range}, resampled only on reset"
+            speed_mode = f"fixed {cfg.speed:g}" if cfg.speed is not None else f"uniform {cfg.speed_range} ({env_cfg.commands['twist'].stairs_up_speed_range} on stairs_up), resampled only on reset"
             print(f"[INFO] Route speed: {speed_mode} m/s")
         if cfg.headless_steps:
             with torch.inference_mode():
@@ -309,7 +390,35 @@ def run_play_pie(cfg: PlayPIEConfig) -> dict:
                         raise RuntimeError("Policy produced non-finite actions.")
                     playback.step(actions)
         elif _resolve_viewer(cfg.viewer) == "native":
-            NativeMujocoViewer(playback, policy).run()
+            viewer = CameraFrustumViewer(playback, policy, verbosity=VerbosityLevel.INFO)
+
+            level = cfg.terrain_level
+
+            def set_level(new_level: int) -> None:
+                nonlocal level
+                new_level = max(0, min(9, new_level))
+                if new_level == level:
+                    return
+                level = new_level
+                playback.unwrapped.scene.terrain.terrain_levels[:] = level
+                print(f"[INFO] Terrain level {level}/9", flush=True)
+                viewer.request_reset()
+                viewer._setup_camera()
+
+            def handle_key(key: int) -> None:
+                # Env switching only moves the selected env; a camera the user
+                # dragged away stays where it was, so re-anchor the follow view.
+                if key in (KEY_COMMA, KEY_PERIOD, KEY_T):
+                    viewer._setup_camera()
+                elif 48 <= key <= 57:
+                    set_level(key - 48)
+                elif key == KEY_LEFT_BRACKET:
+                    set_level(level - 1)
+                elif key == KEY_RIGHT_BRACKET:
+                    set_level(level + 1)
+
+            viewer.user_key_callback = handle_key
+            viewer.run()
         else:
             ViserPlayViewer(playback, policy).run()
         report = {

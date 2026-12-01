@@ -5,6 +5,7 @@ import math
 from dataclasses import fields, replace
 
 from mjlab.managers import CurriculumTermCfg, RewardTermCfg, TerminationTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from src.tasks.pie import mdp
@@ -12,7 +13,7 @@ from src.tasks.pie.mdp import parkour
 from src.tasks.pie.mdp.route_command import RouteVelocityCommandCfg
 from src.tasks.pie.parkour_env import PIEParkourEnvCfg
 from src.tasks.pie.parkour_terrains import PIE_PARKOUR_TERRAINS_CFG
-from .env_cfgs import unitree_go2_pie_env_cfg
+from .env_cfgs import _FOOT_NAMES, _FOOT_RAYS, unitree_go2_pie_env_cfg
 
 
 _PARKOUR_CAMERA_POSITION = (0.34, 0.0, 0.07)
@@ -67,12 +68,34 @@ def unitree_go2_pie_parkour_env_cfg(play: bool = False) -> PIEParkourEnvCfg:
   cfg.rewards["track_linear_velocity"] = RewardTermCfg(
     func=parkour.route_velocity_reward, weight=1.5,
   )
+  cfg.rewards["track_angular_velocity"] = RewardTermCfg(
+    func=parkour.route_yaw_reward, weight=1.5,
+  )
   cfg.rewards["route_goal"] = RewardTermCfg(func=parkour.route_goal_reward, weight=4.0)
   cfg.rewards["orientation"] = RewardTermCfg(func=parkour.parkour_orientation, weight=-1.0)
   cfg.rewards["lin_vel_z"] = RewardTermCfg(func=parkour.parkour_vertical_velocity, weight=-1.0)
-  # Do not impose a fixed trot phase or standing height on jumping routes.
+  # The actor observes no gait clock, so a clock-phase reward cannot be
+  # followed.
   cfg.rewards.pop("foot_gait", None)
-  cfg.rewards.pop("base_height", None)
+  # Nominal body posture on ordinary ground only; climbing, jumping and
+  # landing zones stay unconstrained. 0.34 m is the MoE-CTS Go2 base height
+  # above its supporting foot centres on flat ground.
+  height = cfg.rewards.pop("base_height")
+  cfg.rewards["base_height"] = RewardTermCfg(
+    func=parkour.off_maneuver, weight=-10.0,
+    params={**height.params, "term": mdp.base_height_l2, "target_height": 0.34},
+  )
+  cfg.rewards["body_rocking"] = RewardTermCfg(
+    func=parkour.off_maneuver, weight=-0.5, params={"term": mdp.ang_vel_xy_l2},
+  )
+  # Feet lift before swinging forward instead of skimming or dragging.
+  cfg.rewards["foot_near_ground"] = RewardTermCfg(
+    func=mdp.feet_near_ground_speed, weight=-0.05,
+    params={
+      "sensor_names": _FOOT_RAYS, "foot_radius": 0.022, "sigma": 0.01,
+      "asset_cfg": SceneEntityCfg("robot", site_names=_FOOT_NAMES, preserve_order=True),
+    },
+  )
   torso_contact = ContactSensorCfg(
     name="torso_ground_contact",
     primary=ContactMatch(mode="body", pattern="base_link", entity="robot"),

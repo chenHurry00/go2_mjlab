@@ -6,7 +6,7 @@ import torch
 
 from mjlab.entity import Entity
 from mjlab.managers.scene_entity_config import SceneEntityCfg
-from mjlab.sensor import ContactSensor
+from mjlab.sensor import ContactSensor, RayCastSensor
 from mjlab.utils.lab_api.math import quat_apply_inverse, wrap_to_pi
 
 if TYPE_CHECKING:
@@ -165,6 +165,34 @@ def base_height_reward(
   foot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
   """Reward base height relative to the average height of supporting feet."""
+  height = _base_height_above_support(
+    env, sensor_name, support_force_threshold, base_cfg, foot_cfg
+  )
+  return torch.exp(-10.0 * torch.abs(height - target_height))
+
+
+def base_height_l2(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  target_height: float,
+  support_force_threshold: float = 1.0,
+  base_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  foot_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Penalize squared deviation of base height above the supporting feet."""
+  height = _base_height_above_support(
+    env, sensor_name, support_force_threshold, base_cfg, foot_cfg
+  )
+  return torch.square(height - target_height)
+
+
+def _base_height_above_support(
+  env: ManagerBasedRlEnv,
+  sensor_name: str,
+  support_force_threshold: float,
+  base_cfg: SceneEntityCfg,
+  foot_cfg: SceneEntityCfg,
+) -> torch.Tensor:
   asset: Entity = env.scene[base_cfg.name]
   contact_sensor: ContactSensor = env.scene[sensor_name]
   sensor_data = contact_sensor.data
@@ -189,8 +217,7 @@ def base_height_reward(
     base_z = asset.data.body_link_pos_w[:, base_cfg.body_ids, 2].squeeze(1)
   else:
     base_z = asset.data.root_link_pos_w[:, 2]
-  height_error = torch.abs((base_z - support_z) - target_height)
-  return torch.exp(-10.0 * height_error)
+  return base_z - support_z
 
 
 def body_orientation_l2(
@@ -241,7 +268,11 @@ def feet_slip(
   command_threshold: float = 0.01,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-  """Penalize planar velocity of feet that are in contact."""
+  """Penalize the velocity of feet that are in contact.
+
+  All three components count: a loaded foot sliding up a riser or platform
+  face is slip just like sliding along the ground.
+  """
   asset: Entity = env.scene[asset_cfg.name]
   contact_sensor: ContactSensor = env.scene[sensor_name]
   command = env.command_manager.get_command(command_name)
@@ -251,11 +282,38 @@ def feet_slip(
 
   assert contact_sensor.data.found is not None
   in_contact = (contact_sensor.data.found > 0).float()
-  foot_vel_xy = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]
-  slip_speed = torch.norm(foot_vel_xy, dim=-1)
+  foot_vel = asset.data.site_lin_vel_w[:, asset_cfg.site_ids]
+  slip_speed = torch.norm(foot_vel, dim=-1)
   cost = torch.sum(torch.square(slip_speed) * in_contact, dim=1) * active
   contact_count = torch.sum(in_contact)
   env.extras["log"]["Metrics/slip_velocity_mean"] = torch.sum(
     slip_speed * in_contact
   ) / torch.clamp(contact_count, min=1)
   return cost
+
+
+def feet_near_ground_speed(
+  env: ManagerBasedRlEnv,
+  sensor_names: tuple[str, ...],
+  foot_radius: float,
+  sigma: float,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Penalize horizontal foot speed near the terrain under each foot.
+
+  The weight exp(-gap / sigma) is 1 for a foot on the ground and vanishes once
+  the sole is a few sigma above the terrain, so feet must lift before they
+  swing forward instead of skimming or dragging. ``sensor_names`` are
+  downward foot rays ordered like ``asset_cfg.site_ids``.
+  """
+  asset: Entity = env.scene[asset_cfg.name]
+  gaps = []
+  for sensor_name in sensor_names:
+    sensor: RayCastSensor = env.scene[sensor_name]
+    clearance = sensor.data.pos_w[:, 2:3] - sensor.data.hit_pos_w[..., 2]
+    # A missed ray means the terrain is beyond its range: no penalty.
+    clearance = torch.where(sensor.data.distances < 0, torch.inf, clearance)
+    gaps.append((clearance.amin(dim=1) - foot_radius).clamp_min(0.0))
+  weight = torch.exp(-torch.stack(gaps, dim=1) / sigma)
+  speed_sq = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2].square().sum(-1)
+  return torch.sum(speed_sq * weight, dim=1)

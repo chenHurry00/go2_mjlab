@@ -5,6 +5,10 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 from rsl_rl.algorithms.ppo import PPO
+from rsl_rl.storage import RolloutStorage
+from tensordict import TensorDict
+
+from .symmetry import MIRROR_MEMORY, mirror_joint, mirror_observations
 
 
 class PIEPPO(PPO):
@@ -19,6 +23,7 @@ class PIEPPO(PPO):
     successor_loss_coef: float = 1.0,
     kl_loss_coef: float = 4.0,
     successor_target_group: str = "successor_target",
+    mirror_loss_coef: float = 0.0,
     **kwargs,
   ) -> None:
     super().__init__(*args, **kwargs)
@@ -31,6 +36,47 @@ class PIEPPO(PPO):
       "kl": kl_loss_coef,
     }
     self.successor_target_group = successor_target_group
+    self.mirror_loss_coef = mirror_loss_coef
+    # GRU state of the mirrored rollout, advanced alongside the real one.
+    self.mirror_memory: torch.Tensor | None = None
+    if mirror_loss_coef > 0:
+      steps, envs = self.storage.observations.batch_size
+      width = self.actor.memory_num_layers * self.actor.memory_hidden_dim
+      self.storage.observations.set(
+        MIRROR_MEMORY, torch.zeros(steps, envs, width, device=self.device)
+      )
+
+  def _advance_mirror_memory(self, obs: TensorDict) -> torch.Tensor:
+    """Step the GRU on the mirrored observation; return the state it started from."""
+    actor = self.actor
+    memory = self.mirror_memory
+    if memory is None:
+      memory = torch.zeros(
+        actor.memory_num_layers, obs.batch_size[0], actor.memory_hidden_dim,
+        device=self.device,
+      )
+    real_memory = actor.memory_hidden
+    actor.memory_hidden = memory
+    try:
+      actor(mirror_observations(obs))
+      self.mirror_memory = actor.memory_hidden
+    finally:
+      actor.memory_hidden = real_memory
+    return memory.transpose(0, 1).flatten(1)
+
+  def _mirror_loss(self, batch: RolloutStorage.Batch) -> torch.Tensor:
+    """Regress the action mean on mirrored states onto M(mu(s)).
+
+    Must run after the real forward pass: its action mean is the detached
+    target, so symmetry is learned without off-policy PPO ratios.
+    """
+    actor = self.actor
+    target = mirror_joint(actor.output_mean.detach())
+    memory = batch.observations[MIRROR_MEMORY][0].unflatten(
+      -1, (actor.memory_num_layers, actor.memory_hidden_dim)
+    ).transpose(0, 1).contiguous()
+    mean = actor(mirror_observations(batch.observations), masks=batch.masks, hidden_state=memory)
+    return (mean - target).square().mean()
 
   def act(self, obs):
     """Collect recurrent rollouts without retaining the rollout graph."""
@@ -47,8 +93,11 @@ class PIEPPO(PPO):
       self.transition.distribution_params = tuple(
         param.detach() for param in self.actor.output_distribution_params
       )
+      mirror_memory = self._advance_mirror_memory(obs) if self.mirror_loss_coef > 0 else None
     # Replacing supervision fields must not mutate the environment's cache.
     self.transition.observations = obs.clone(recurse=False)
+    if mirror_memory is not None:
+      self.transition.observations[MIRROR_MEMORY] = mirror_memory
     return self.transition.actions
 
   def process_env_step(self, obs, rewards, dones, extras) -> None:
@@ -62,6 +111,8 @@ class PIEPPO(PPO):
     # These are not successors of the terminal physical state.
     self.transition.observations["successor_valid"] = (~dones.bool()).float().unsqueeze(-1)
     super().process_env_step(obs, rewards, dones, extras)
+    if self.mirror_memory is not None:
+      self.mirror_memory[:, dones.bool()] = 0.0
 
   def update(self) -> dict[str, float]:
     mean_value_loss = 0.0
@@ -70,6 +121,7 @@ class PIEPPO(PPO):
     mean_auxiliary = {name: 0.0 for name in self.auxiliary_coefficients}
     mean_extra_metrics: dict[str, float] = {}
     mean_rnd_loss = 0.0 if self.rnd else None
+    mean_mirror_loss = 0.0
 
     if self.actor.is_recurrent or self.critic.is_recurrent:
       generator = self.storage.recurrent_mini_batch_generator(
@@ -168,6 +220,10 @@ class PIEPPO(PPO):
         - self.entropy_coef * entropy.mean()
         + self.auxiliary_loss_coef * weighted_auxiliary
       )
+      if self.mirror_loss_coef > 0:
+        mirror_loss = self._mirror_loss(batch)
+        loss = loss + self.mirror_loss_coef * mirror_loss
+        mean_mirror_loss += mirror_loss.item()
 
       if self.rnd:
         with torch.no_grad():
@@ -227,6 +283,8 @@ class PIEPPO(PPO):
     if mean_rnd_loss is not None:
       loss_dict["rnd"] = mean_rnd_loss
     loss_dict.update({key: value / num_updates for key, value in mean_extra_metrics.items()})
+    if self.mirror_loss_coef > 0:
+      loss_dict["mirror"] = mean_mirror_loss / num_updates
     return loss_dict
 
   def _compute_auxiliary_loss(self, batch_size: int, batch_index: int):

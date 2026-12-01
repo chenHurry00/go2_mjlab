@@ -25,6 +25,9 @@ register_mjlab_task(
 def _parkour_runner_cfg():
   cfg = unitree_go2_pie_ppo_runner_cfg()
   cfg.experiment_name = "go2_pie_parkour"
+  # Regress the policy on mirrored states onto the mirrored real action, so
+  # left and right legs share one control law.
+  cfg.algorithm.mirror_loss_coef = 1.0
   return cfg
 
 

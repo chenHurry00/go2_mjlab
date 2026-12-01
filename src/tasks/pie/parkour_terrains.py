@@ -27,6 +27,7 @@ TerrainKind = Literal[
   "slope_up", "slope_down",
 ]
 ROUTE_POINTS = 8
+MANEUVER_SPANS = 6
 
 
 def _place_obstacles(widths, start, end, min_gap, rng):
@@ -57,7 +58,9 @@ class ParkourTerrainCfg(SubTerrainCfg):
   stone_height_jitter_range: tuple[float, float] = (0.005, 0.025)
   stone_field_width: float = 2.4
   stone_field_length_range: tuple[float, float] = (8.0, 10.0)
-  platform_height_range: tuple[float, float] = (0.05, 0.75)
+  # Capped near Extreme Parkour's 0.45 m step: above ~0.5 m no policy has learned a
+  # climb, and those levels only taught standing at the wall.
+  platform_height_range: tuple[float, float] = (0.05, 0.50)
   step_height_range: tuple[float, float] = (0.03, 0.35)
   stair_height_range: tuple[float, float] = (0.03, 0.25)
   gap_width_range: tuple[float, float] = (0.10, 1.0)
@@ -76,6 +79,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
   roughness_vertical_scale: float = 0.005
   flat_patch_sampling: dict[str, FlatPatchSamplingCfg] = field(default_factory=lambda: {
     "route_goals": FlatPatchSamplingCfg(num_patches=ROUTE_POINTS, patch_radius=0.1),
+    "maneuver_bounds": FlatPatchSamplingCfg(num_patches=2 * MANEUVER_SPANS, patch_radius=0.1),
   })
 
   def function(self, difficulty, spec, rng) -> TerrainOutput:
@@ -107,6 +111,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
     goals[:, 1] = mid + rng.uniform(-self.lateral_range, self.lateral_range, ROUTE_POINTS)
     goals[[0, -1], 1] = mid
     height_profile = None
+    maneuver_spans = []
     if self.kind not in ("gap", "stepping_stones"):
       box(0, length, 0, width, 0)
 
@@ -128,6 +133,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
         raise ValueError("Invalid stone grid dimensions.")
       start = rng.uniform(3.0, length - 3.0 - field_length)
       end = start + field_length
+      maneuver_spans = [(start, end)]
       pit_depth = rng.uniform(0.6, 0.8)
       if height_jitter >= pit_depth:
         raise ValueError("Stone height jitter must keep every top above the pit floor.")
@@ -168,6 +174,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
       left = 0.0
       intervals = _place_obstacles(np.full(6, gap_width), 3.0, length - 2.0,
                                    self.obstacle_min_spacing, rng)
+      maneuver_spans = intervals
       for i, (gap_start, gap_end) in enumerate(intervals):
         # Solid banks meet the pit floor; no exposed slab underside can hook a leg.
         box(left, gap_start, 0, width, 0, bottom=-pit_depth)
@@ -180,6 +187,8 @@ class ParkourTerrainCfg(SubTerrainCfg):
       lengths = 1.0 + (end - start - 6.0) * rng.dirichlet(np.ones(6) * 2)
       boundaries = np.r_[start, start + np.cumsum(lengths)]
       heights = np.array([1, 2, 3, 3, 2, 1]) * height(self.step_height_range)
+      transitions = boundaries[np.diff(np.r_[0, heights, 0]) != 0]
+      maneuver_spans = [(x, x) for x in transitions]
       for i, top in enumerate(heights):
         y = goals[i + 1, 1]
         box(boundaries[i], boundaries[i + 1], y - 1.0, y + 1.0, top)
@@ -193,6 +202,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
       lengths = rng.uniform(*self.platform_length_range, count)
       intervals = _place_obstacles(lengths, 2.75, length - 2.75,
                                    self.platform_min_spacing, rng)
+      maneuver_spans = [(x, x) for interval in intervals for x in interval]
       route = [[2.0, mid, 0.0], [length - 1.0, mid, 0.0]]
       floor_intervals = []
       previous_landing = 2.0
@@ -218,6 +228,7 @@ class ParkourTerrainCfg(SubTerrainCfg):
       rise = height(self.stair_height_range)
       count, tread = 8, 0.30
       start = length / 2 - count * tread / 2 + rng.uniform(-1.0, 1.0)
+      maneuver_spans = [(start, start + count * tread)]
       top = count * rise
       if self.kind == "stairs_down":
         box(0, start, 0, width, top)
@@ -255,7 +266,16 @@ class ParkourTerrainCfg(SubTerrainCfg):
       geometries = roughen_box_surfaces(
         spec, geometries, origin, goals, self, rng, height_profile=height_profile,
       )
-    return TerrainOutput(origin=origin, geometries=geometries, flat_patches={"route_goals": goals})
+    # Explicit points share the route's world transform. Reversed spans are
+    # padding; zero-width spans represent real vertical faces.
+    bounds = np.zeros((MANEUVER_SPANS, 2, 3))
+    bounds[:, :, 1] = mid
+    bounds[:, 0, 0] = length
+    for index, (left, right) in enumerate(maneuver_spans):
+      bounds[index, :, 0] = (left, right)
+    return TerrainOutput(origin=origin, geometries=geometries, flat_patches={
+      "route_goals": goals, "maneuver_bounds": bounds.reshape(-1, 3),
+    })
 
 
 PIE_PARKOUR_TERRAINS_CFG = TerrainGeneratorCfg(

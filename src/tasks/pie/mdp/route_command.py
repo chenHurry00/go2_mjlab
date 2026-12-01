@@ -19,6 +19,10 @@ class RouteVelocityCommand(UniformVelocityCommand):
     self.goal_table = terrain.flat_patches["route_goals"]
     self.num_goals = self.goal_table.shape[2]
     self.goals = self.goal_table[terrain.terrain_levels, terrain.terrain_types].clone()
+    self.maneuver_table = terrain.flat_patches["maneuver_bounds"]
+    self.maneuver_bounds = self.maneuver_table[
+      terrain.terrain_levels, terrain.terrain_types
+    ].clone().reshape(self.num_envs, -1, 2, 3)
     self.goal_index = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
     self.completed = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
     self.new_goal = torch.zeros(self.num_envs, device=self.device)
@@ -29,7 +33,10 @@ class RouteVelocityCommand(UniformVelocityCommand):
     self._rows = torch.arange(self.num_envs, device=self.device)
     self.is_flat = torch.zeros_like(self.completed)
     self.is_gap = torch.zeros_like(self.completed)
+    self.is_platform = torch.zeros_like(self.completed)
+    self.is_slope = torch.zeros_like(self.completed)
     self.is_stepping_stones = torch.zeros_like(self.completed)
+    self.is_stairs_up = torch.zeros_like(self.completed)
     self.metrics["route_completion"] = torch.zeros(self.num_envs, device=self.device)
 
   @property
@@ -43,6 +50,9 @@ class RouteVelocityCommand(UniformVelocityCommand):
     self.goals[env_ids] = self.goal_table[
       terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]
     ]
+    self.maneuver_bounds[env_ids] = self.maneuver_table[
+      terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]
+    ].reshape(len(env_ids), -1, 2, 3)
     self.goal_index[env_ids] = 0
     self.completed[env_ids] = False
     self.new_goal[env_ids] = 0
@@ -56,9 +66,13 @@ class RouteVelocityCommand(UniformVelocityCommand):
     ids = (column[:, None] >= cutoffs).sum(1).clamp(max=len(names) - 1)
     self.is_flat[env_ids] = ids == names.index("flat") if "flat" in names else False
     self.is_gap[env_ids] = ids == names.index("gap") if "gap" in names else False
+    self.is_platform[env_ids] = ids == names.index("platform") if "platform" in names else False
+    slopes = [names.index(n) for n in ("slope_up", "slope_down") if n in names]
+    self.is_slope[env_ids] = torch.isin(ids, torch.tensor(slopes, device=self.device))
     self.is_stepping_stones[env_ids] = (
       ids == names.index("stepping_stones") if "stepping_stones" in names else False
     )
+    self.is_stairs_up[env_ids] = ids == names.index("stairs_up") if "stairs_up" in names else False
     return super().reset(env_ids)
 
   def refresh_route(self):
@@ -97,6 +111,12 @@ class RouteVelocityCommand(UniformVelocityCommand):
   def _resample_command(self, env_ids):
     self.reference_speed[env_ids] = torch.empty(len(env_ids), device=self.device).uniform_(
       *self.cfg.speed_range
+    )
+    # Stair treads bound the stride, so references above about 0.6 m/s are out
+    # of reach on high rises; sample stair references within reach.
+    stairs = env_ids[self.is_stairs_up[env_ids]]
+    self.reference_speed[stairs] = torch.empty(len(stairs), device=self.device).uniform_(
+      *self.cfg.stairs_up_speed_range
     )
     if self.speed_override is not None:
       self.reference_speed[env_ids] = self.speed_override
@@ -156,12 +176,15 @@ class RouteVelocityCommand(UniformVelocityCommand):
 @dataclass(kw_only=True)
 class RouteVelocityCommandCfg(UniformVelocityCommandCfg):
   speed_range: tuple[float, float] = (0.3, 1.2)
+  stairs_up_speed_range: tuple[float, float] = (0.3, 0.6)
   goal_radius: float = 0.4
 
   def __post_init__(self):
     super().__post_init__()
     if not 0 < self.speed_range[0] <= self.speed_range[1]:
       raise ValueError("Automatic route speeds must be strictly positive.")
+    if not 0 < self.stairs_up_speed_range[0] <= self.stairs_up_speed_range[1]:
+      raise ValueError("Stair route speeds must be strictly positive.")
     if self.goal_radius <= 0:
       raise ValueError("goal_radius must be positive.")
 
