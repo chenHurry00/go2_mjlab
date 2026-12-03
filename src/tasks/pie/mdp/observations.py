@@ -63,6 +63,7 @@ def camera_depth(
   sensor_name: str,
   cutoff_distance: float = 3.0,
   min_depth: float = 0.05,
+  min_valid_z: float | None = None,
   crop_left: int = 0,
   crop_right: int = 0,
   gaussian_blur: tuple[int, float] | None = None,
@@ -86,6 +87,20 @@ def camera_depth(
   depth = sensor.data.depth
   assert depth is not None, f"Camera '{sensor_name}' has no depth output."
   depth = depth.permute(0, 3, 1, 2)
+  if min_valid_z is not None:
+    # A stereo depth camera returns no depth closer than its Min-Z, measured
+    # along the optical axis.  MuJoCo-Warp depth is the distance along each
+    # unit pixel ray, so scale by the ray's axial component (same pinhole
+    # model as mujoco_warp compute_ray) before thresholding.  The zeroed
+    # pixels then take the invalid -> cutoff fill below, as on the robot.
+    height, width = depth.shape[-2:]
+    half = math.tan(math.radians(sensor.cfg.fovy) / 2.0)
+    rows = torch.arange(height, device=depth.device, dtype=depth.dtype)
+    cols = torch.arange(width, device=depth.device, dtype=depth.dtype)
+    ty = (1.0 - 2.0 * (rows + 0.5) / height) * half
+    tx = (2.0 * (cols + 0.5) / width - 1.0) * half * width / height
+    axial = torch.rsqrt(1.0 + ty[:, None].square() + tx[None, :].square())
+    depth = torch.where(depth * axial < min_valid_z, torch.zeros_like(depth), depth)
   if crop_left < 0 or crop_right < 0:
     raise ValueError("Depth crop widths must be nonnegative.")
   if crop_left + crop_right >= depth.shape[-1]:
@@ -169,23 +184,38 @@ def camera_depth(
 
 
 class DepthHistory(ManagerTermBase):
+  """10 Hz depth frame history with an explicit per-episode delivery delay.
+
+  A frame is captured only on a fresh camera render (``env.sense_tick`` a
+  multiple of ``update_period_steps``), waits ``d`` control steps, then enters
+  the history; between deliveries the newest frame is held. ``d`` is drawn
+  once per env and episode from ``delivery_delay_steps``. Keeping ``d`` below
+  the update period means at most one frame is in flight, so frames are
+  delivered in capture order. Until the first frame of an episode arrives the
+  history reads as empty space (cutoff distance); the first delivered frame
+  then fills every history slot, as the undelayed history did on reset.
+  """
 
   def __init__(self, cfg, env: ManagerBasedRlEnv):
     del cfg
     super().__init__(env)
     self._history: torch.Tensor | None = None
-    self._last_update_step = torch.full(
+    self._pending: torch.Tensor | None = None
+    self._pending_due = torch.full(
       (self.num_envs,), -1, dtype=torch.long, device=self.device
     )
+    self._delay = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+    self._last_capture_tick = -1
     self._needs_reset = torch.ones(
       self.num_envs, dtype=torch.bool, device=self.device
     )
+    self._awaiting_first = torch.ones_like(self._needs_reset)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     if env_ids is None:
       env_ids = slice(None)
     self._needs_reset[env_ids] = True
-    self._last_update_step[env_ids] = -1
+    self._pending_due[env_ids] = -1
 
   def __call__(
     self,
@@ -193,6 +223,7 @@ class DepthHistory(ManagerTermBase):
     sensor_name: str,
     cutoff_distance: float = 3.0,
     min_depth: float = 0.05,
+    min_valid_z: float | None = None,
     crop_left: int = 0,
     crop_right: int = 0,
     gaussian_blur: tuple[int, float] | None = None,
@@ -203,24 +234,37 @@ class DepthHistory(ManagerTermBase):
     pixel_failure_zero: float | None = None,
     frame_history_length: int = 2,
     update_period_steps: int = 5,
+    delivery_delay_steps: tuple[int, int] = (0, 0),
   ) -> torch.Tensor:
     if frame_history_length <= 0:
       raise ValueError("Depth frame history length must be positive.")
     if update_period_steps <= 0:
       raise ValueError("Depth update period must be positive.")
+    render_period = int(getattr(env.cfg, "depth_render_period_steps", 1))
+    if update_period_steps % render_period != 0:
+      raise ValueError(
+        "Depth update period must be a multiple of the render period, "
+        "otherwise captures would read stale renders."
+      )
+    min_delay, max_delay = (int(v) for v in delivery_delay_steps)
+    if not 0 <= min_delay <= max_delay < update_period_steps:
+      raise ValueError(
+        "Depth delivery delay must satisfy 0 <= min <= max < update period."
+      )
 
-    episode_step = env.episode_length_buf.to(device=self.device, dtype=torch.long)
-    periodic_update = episode_step.remainder(update_period_steps) == 0
-    update_mask = self._needs_reset | (
-      periodic_update & (episode_step != self._last_update_step)
+    # -1 only for calls made before the first sim.sense() (manager init).
+    tick = int(getattr(env, "sense_tick", -1))
+    capture = tick < 0 or (
+      tick % update_period_steps == 0 and tick != self._last_capture_tick
     )
-
-    if self._history is None or bool(torch.any(update_mask)):
+    frame = None
+    if capture or self._history is None:
       frame = camera_depth(
         env,
         sensor_name=sensor_name,
         cutoff_distance=cutoff_distance,
         min_depth=min_depth,
+        min_valid_z=min_valid_z,
         crop_left=crop_left,
         crop_right=crop_right,
         gaussian_blur=gaussian_blur,
@@ -230,42 +274,43 @@ class DepthHistory(ManagerTermBase):
         random_convolution=random_convolution,
         pixel_failure_zero=pixel_failure_zero,
       )
+    if self._history is None:
+      assert frame is not None
+      self._history = torch.ones(
+        (self.num_envs, frame_history_length, *frame.shape[1:]),
+        device=self.device, dtype=frame.dtype,
+      )
+      self._pending = torch.ones_like(frame)
+      self._needs_reset[:] = True
+    assert self._pending is not None
 
-      if self._history is None:
-        self._history = frame.unsqueeze(1).repeat(
-          1, frame_history_length, 1, 1, 1
-        )
-        update_mask = torch.ones_like(update_mask)
-        reset_mask = update_mask
-      else:
-        expected_shape = (
-          self.num_envs,
-          frame_history_length,
-          *frame.shape[1:],
-        )
-        if tuple(self._history.shape) != expected_shape:
-          raise ValueError(
-            "Depth history shape changed from "
-            f"{tuple(self._history.shape)} to {expected_shape}."
-          )
-        reset_mask = update_mask & self._needs_reset
-        shift_mask = update_mask & ~reset_mask
-        if bool(torch.any(shift_mask)):
-          self._history[shift_mask, :-1] = self._history[
-            shift_mask, 1:
-          ].clone()
-          self._history[shift_mask, -1] = frame[shift_mask]
-        if bool(torch.any(reset_mask)):
-          self._history[reset_mask] = (
-            frame[reset_mask]
-            .unsqueeze(1)
-            .repeat(1, frame_history_length, 1, 1, 1)
-          )
+    reset_ids = self._needs_reset.nonzero(as_tuple=False).squeeze(-1)
+    if reset_ids.numel() > 0:
+      # Normalized depth 1.0 == cutoff distance == no obstacle in range.
+      self._history[reset_ids] = 1.0
+      self._pending_due[reset_ids] = -1
+      self._awaiting_first[reset_ids] = True
+      self._delay[reset_ids] = torch.randint(
+        min_delay, max_delay + 1, (reset_ids.numel(),), device=self.device
+      )
+      self._needs_reset[reset_ids] = False
 
-      self._last_update_step[update_mask] = episode_step[update_mask]
-      self._needs_reset[update_mask] = False
+    if capture and tick >= 0:
+      assert frame is not None
+      self._pending.copy_(frame)
+      self._pending_due[:] = tick + self._delay
+      self._last_capture_tick = tick
 
-    assert self._history is not None
+    due = (self._pending_due >= 0) & (self._pending_due <= tick)
+    if bool(torch.any(due)):
+      shift = due & ~self._awaiting_first
+      first = due & self._awaiting_first
+      self._history[shift, :-1] = self._history[shift, 1:].clone()
+      self._history[shift, -1] = self._pending[shift]
+      self._history[first] = self._pending[first].unsqueeze(1)
+      self._pending_due[due] = -1
+      self._awaiting_first[due] = False
+
     return self._history.reshape(self.num_envs, -1)
 
 

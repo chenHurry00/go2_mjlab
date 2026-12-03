@@ -16,9 +16,9 @@ class PIEEnvCfg(ManagerBasedRlEnvCfg):
 
   The policy consumes depth through a 10 Hz frame history, so rendering at
   the full 50 Hz control rate wastes most renders. Period 5 matches the
-  RealSense-grade 10 Hz camera clock used by the PIE paper: frames become
-  up to N-1 control steps stale, exactly like a physical camera whose clock
-  is not aligned with the control loop or episode resets. Keep 1 for
+  10 Hz depth update. ``DepthHistory`` captures frames only on render ticks
+  (``sense_tick``) and models camera latency explicitly with its delivery
+  delay, so a stale render is never mistaken for a fresh frame. Keep 1 for
   playback so the depth display refreshes at the sensor rate.
   """
 
@@ -33,21 +33,24 @@ class PIEEnv(ManagerBasedRlEnv):
     self._install_depth_render_schedule()
 
   def _install_depth_render_schedule(self) -> None:
-    """Skip camera renders between depth ticks; raycasts stay at full rate."""
+    """Count sense calls and skip camera renders between depth ticks.
+
+    ``sense_tick`` is the index of the latest ``sim.sense()`` call; the camera
+    image is fresh exactly when ``sense_tick % depth_render_period_steps == 0``.
+    Raycasts stay at full rate.
+    """
     period = int(self.cfg.depth_render_period_steps)
     ctx = self.sim._sensor_context
-    if period <= 1 or ctx is None or not ctx.has_cameras:
-      return
     sim = self.sim
     full_sense = sim.sense
+    skip_renders = period > 1 and ctx is not None and ctx.has_cameras
     wp_model, wp_data = sim._wp_model, sim._wp_data
     device = sim.wp_device
-    tick = -1
+    self.sense_tick = -1
 
     def scheduled_sense() -> None:
-      nonlocal tick
-      tick += 1
-      if tick % period == 0:
+      self.sense_tick += 1
+      if not skip_renders or self.sense_tick % period == 0:
         full_sense()
         return
       ctx.prepare()

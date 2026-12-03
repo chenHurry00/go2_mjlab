@@ -385,7 +385,7 @@ class KeyboardCommandEnv:
             pipeline = {
                 key: params[key]
                 for key in ("sensor_name", "cutoff_distance", "min_depth",
-                            "crop_left", "crop_right", "gaussian_blur", "resize")
+                            "min_valid_z", "crop_left", "crop_right", "gaussian_blur", "resize")
                 if key in params
             }
             stage_defs = [("No augmentation", {})] + [

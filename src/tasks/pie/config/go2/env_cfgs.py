@@ -6,6 +6,7 @@ import copy
 import math
 from dataclasses import dataclass, replace
 
+from mjlab.actuator import DelayedActuatorCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.envs.mdp import dr
 from mjlab.envs.mdp.actions import JointPositionActionCfg
@@ -34,6 +35,7 @@ from mjlab.viewer import ViewerConfig
 from src.assets.robots import get_go2_robot_cfg
 from src.tasks.pie.env import PIEEnvCfg
 from src.tasks.pie import mdp
+from src.tasks.pie.mdp.actuator_dr import scale_effort_limits
 from src.tasks.pie.mdp.velocity_command import TerrainAwareVelocityCommandCfg
 from src.tasks.pie.terrains import PIE_TERRAINS_CFG
 
@@ -77,6 +79,18 @@ _PIE_DEPTH_NOISE_GAUSSIAN = 0.03
 _PIE_DEPTH_PERLIN_NOISE = (0.02, 8)  # (amplitude m, grid cell px)
 _PIE_DEPTH_RANDOM_CONVOLUTION = 3  # kernel size
 _PIE_DEPTH_PIXEL_FAILURE_ZERO = 0.01
+# D435i at 640x360 reports no depth closer than 0.15 m along the optical axis
+# (D400 datasheet Table 4-11, nominal Min-Z).  The near blind zone becomes
+# invalid and is filled with the cutoff distance, like the deployed pipeline.
+_PIE_DEPTH_MIN_VALID_Z = 0.15
+
+# System latency randomization, drawn once per env and episode (2026-12-01,
+# PJD). Action: PD position target delay in 5 ms physics steps, 0-20 ms.
+# Depth: delivery delay of each 10 Hz frame in 20 ms control steps, 20-80 ms,
+# on top of the 10 Hz hold; covers the Go2 D435i USB2 640x360/30 Hz frame age
+# measured at the 10 Hz update (median 45 ms, P95 62 ms).
+_PIE_ACTION_DELAY_PHYSICS_STEPS = (0, 4)
+_PIE_DEPTH_DELIVERY_DELAY_STEPS = (1, 4)
 
 # The manufacturer ranges allow a thigh to rotate into a mechanically valid but
 # unusable inverted-leg branch.  Keep the original lower limits and give PIE a
@@ -99,7 +113,20 @@ def _get_pie_go2_spec():
 
 
 def _get_pie_go2_robot_cfg():
-  return replace(get_go2_robot_cfg(), spec_fn=_get_pie_go2_spec)
+  cfg = replace(get_go2_robot_cfg(), spec_fn=_get_pie_go2_spec)
+  # Lags are set per episode by the ``action_delay`` reset event; mjlab must
+  # never redraw them on its own (default redraws every physics step).
+  delayed = tuple(
+    DelayedActuatorCfg(
+      base_cfg=actuator,
+      delay_target="position",
+      delay_min_lag=_PIE_ACTION_DELAY_PHYSICS_STEPS[0],
+      delay_max_lag=_PIE_ACTION_DELAY_PHYSICS_STEPS[1],
+      delay_update_period=10**9,
+    )
+    for actuator in cfg.articulation.actuators
+  )
+  return replace(cfg, articulation=replace(cfg.articulation, actuators=delayed))
 
 
 def _proprio_terms(*, noisy: bool) -> dict[str, ObservationTermCfg]:
@@ -203,7 +230,7 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
   )
 
   # MuJoCo cameras look along local -Z with local +Y as image-up.  This
-  # quaternion points the optical axis forward and 20 degrees down while
+  # quaternion points the optical axis forward and 30 degrees down while
   # keeping image-up aligned with the robot's +Z axis.  MuJoCo takes a
   # vertical FOV, so convert PIE's 87-degree horizontal FOV using its raw
   # 106 x 60 render aspect ratio.  The observation then applies PIE's
@@ -214,7 +241,9 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
     # Match the source PIE front-camera transform and keep the optical
     # center just ahead of the Go2 nose geometry.
     pos=(0.345, 0.0, 0.07),
-    quat=(0.5792280, 0.4055798, -0.4055798, -0.5792280),
+    # 30 degrees down (PIE uses 20) keeps the nearest visible ground at
+    # about 0.25 m instead of 0.37 m; the D435i is mounted to match.
+    quat=(0.6123724, 0.3535534, -0.3535534, -0.6123724),
     fovy=_PIE_DEPTH_FOVY_DEG,
     width=_PIE_DEPTH_RAW_WIDTH,
     height=_PIE_DEPTH_HEIGHT,
@@ -248,6 +277,7 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
           params={
             "sensor_name": depth_camera.name,
             "cutoff_distance": 3.0,
+            "min_valid_z": _PIE_DEPTH_MIN_VALID_Z,
             "crop_left": _PIE_DEPTH_CROP_LEFT,
             "crop_right": _PIE_DEPTH_CROP_RIGHT,
             "gaussian_blur": (3, 1.0),
@@ -259,6 +289,7 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
             "pixel_failure_zero": _PIE_DEPTH_PIXEL_FAILURE_ZERO,
             "frame_history_length": 2,
             "update_period_steps": 5,
+            "delivery_delay_steps": _PIE_DEPTH_DELIVERY_DELAY_STEPS,
           },
         )
       },
@@ -446,12 +477,16 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
     ),
     "motor_strength": EventTermCfg(
       mode="startup",
-      func=dr.effort_limits,
+      func=scale_effort_limits,
       params={
         "asset_cfg": SceneEntityCfg("robot"),
         "effort_limit_range": (0.9, 1.1),
-        "operation": "scale",
       },
+    ),
+    "action_delay": EventTermCfg(
+      mode="reset",
+      func=dr.sync_actuator_delays,
+      params={"lag_range": _PIE_ACTION_DELAY_PHYSICS_STEPS},
     ),
     "camera_position": EventTermCfg(
       mode="startup",
@@ -610,6 +645,11 @@ def unitree_go2_pie_env_cfg(play: bool = False) -> PIEEnvCfg:
     cfg.events["reset_robot_joints"].params.update(
       position_range=(0.0, 0.0), velocity_range=(0.0, 0.0),
     )
+    # Nominal playback has no system latency; evaluation scripts add fixed
+    # lags explicitly. Action lags stay 0 without the ``action_delay`` event.
+    cfg.observations["camera"].terms["front_depth"].params[
+      "delivery_delay_steps"
+    ] = (0, 0)
     cfg.curriculum = {}
     cfg.events["randomize_terrain"] = EventTermCfg(
       func=envs_mdp.randomize_terrain,
