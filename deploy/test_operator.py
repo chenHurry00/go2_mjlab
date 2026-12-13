@@ -265,15 +265,20 @@ class OperatorTests(unittest.TestCase):
         r.update(bad, 0, .01)
 
   def test_controller(self):
+    action = np.tile([.4, .8, 5.2, -.4, -.8, -4.4], 2)
+
     class Actor:
       hidden = np.zeros(128)
       def reset(self):
         self.hidden.fill(0)
       def __call__(self, obs, *args):
         np.testing.assert_array_equal(obs[6:9], 0)
-        return np.full(12, 50.)
+        return action
 
     q0 = np.tile([.1, .9, -1.8], 4)
+    reference = q0 + .25 * action
+    self.assertGreater(reference[2], LIMITS[2, 1])
+    self.assertLess(reference[5], LIMITS[5, 0])
     c = Controller(Actor(), SimpleNamespace(q0=q0), zero_speed=True)
     m = SimpleNamespace(imu_state=SimpleNamespace(quaternion=[1,0,0,0], gyroscope=[0]*3),
                         motor_state=[SimpleNamespace(q=v, dq=0.) for v in PRONE])
@@ -297,11 +302,12 @@ class OperatorTests(unittest.TestCase):
     step(3.4)
     self.assertEqual(c.remote.mode, "stand")
     np.testing.assert_allclose(step(4, A), STAND_Q)
-    for i in range(1, 52):
+    for i in range(1, 51):
       target = step(4 + i * .02, stick=1.)
       if i == 25:
-        np.testing.assert_allclose(target, (STAND_Q + LIMITS[:, 1]) / 2)
-    np.testing.assert_allclose(target, LIMITS[:, 1])
+        np.testing.assert_allclose(target, (STAND_Q + reference) / 2)
+        np.testing.assert_array_equal(c.inputs[2][-12:], action.astype(np.float32))
+    np.testing.assert_allclose(target, reference)
     with self.assertRaises(RuntimeError):
       step(5, age=.051)
     for angle in (44, 46, 180):

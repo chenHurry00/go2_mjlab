@@ -9,7 +9,7 @@ from .remote import START, Remote, decode
 
 
 MOTORS = (3, 4, 5, 0, 1, 2, 9, 10, 11, 6, 7, 8)
-# PIECAM30 deploy_probe/contract.json, in FL, FR, RL, RR order.
+# Soft joint ranges for offline comparisons only, in FL, FR, RL, RR order.
 LIMITS = np.array([(-.942480, .942480), (-1.382259, 2.011460), (-2.628453, -.932008)] * 2
                   + [(-.942480, .942480), (-.387419, 2.063819), (-2.628453, -.932008)] * 2)
 KP = np.tile([20., 20., 40.], 4)
@@ -116,7 +116,8 @@ class Controller:
     self.inputs = start, time.monotonic(), obs, history, hidden
     if not np.isfinite(self.action).all() or not np.isfinite(self.policy.hidden).all():
       raise RuntimeError("Invalid policy output")
-    target = np.clip(self.contract.q0 + .25 * self.action, *LIMITS.T)
+    # Match the training PD reference, which may exceed the joint range.
+    target = self.contract.q0 + .25 * self.action
     # Start A at the last standing setpoint. Advance only on successful policy steps.
     self.policy_weight = min(1., self.pie_steps / 50)
     self.pie_steps += 1
